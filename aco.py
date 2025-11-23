@@ -1,30 +1,32 @@
+import copy
 import math
 import numpy as np
 from time_window_interface import TimeWindowInterface
 from order import Order
+from transportConfig import transportConfig
 
 def formDistanceMatrix(orderList: list[Order]):
-        n = len(orderList)
-        matrix = [[0.0] * n for _ in range(n)]
-        
-        for i in range(n):
-            for j in range(n):
-                if i == j:
-                    continue
-                p1 = orderList[i].getCoordinates()
-                p2 = orderList[j].getCoordinates()
-
-                dist = math.sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
-                
-                matrix[i][j] = dist
-        return matrix
+    n = len(orderList)
+    matrix = [[0.0] * n for _ in range(n)]
+    
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            p1 = orderList[i].getCoordinates()
+            p2 = orderList[j].getCoordinates()
+            dist = math.sqrt((p1[0] - p2[0])**2 + (p1[1] - p2[1])**2)
+            matrix[i][j] = dist
+    return matrix
 
 class ACOInterface():
-    def __init__(self, workStartTime, orderList: list[Order]):
+    def __init__(self, workStartTime, workEndTime, orderList: list[Order], transportConfigList: list[transportConfig]):
         self.timeWindowInterface = TimeWindowInterface(workStartTime)
+        self.workStartTime = 0
+        self.workEndTime = self.timeWindowInterface.timeStrToMinutes(workEndTime)
         self._orderList = orderList
+        self._transportCnfig = transportConfigList
         self._distanceMatrix = formDistanceMatrix(orderList)
-        pass
 
     def addToOrderList(self, newOrders: list[Order]):
         self._orderList.append(newOrders)
@@ -36,87 +38,162 @@ class ACOInterface():
                 del self._orderList[index]
         self._distanceMatrix = formDistanceMatrix(self._orderList)
 
-    def _calculateEta(self, i, j, currentTime):
-        time = self._distanceMatrix[i][j]
-        arrivalTime = time + currentTime
-        coeficient = self.timeWindowInterface.getTimeInfluence(arrivalTime, self._orderList[j])
+    def _calculateEta(self, currentPoint, nextPoint, currentTime):
+        dist = self._distanceMatrix[currentPoint][nextPoint]
+        arrivalTime = currentTime + dist
+
+        tw = self._orderList[nextPoint].getTimeWindow()
+        openWindowTime = self.timeWindowInterface.timeStrToMinutes(tw[0])
+        closeWindowTime = self.timeWindowInterface.timeStrToMinutes(tw[1])
+
+        if arrivalTime > closeWindowTime or arrivalTime > self.workEndTime:
+            return 0.0
         
-        eta = 1 / (time + time * coeficient)
-        return eta
+        waitTime = max(0, openWindowTime - arrivalTime)
+        urgencyTime = closeWindowTime - (arrivalTime + waitTime)
+
+        weight = dist + (2.0 * waitTime) + (0.5 * urgencyTime)
+
+        return 1.0 / (weight + 1e-10)
     
-    def _calculateTime(self, route, currentTime):
-        arrivalTime = currentTime
-        timeValue = 0.0
-        for i in range(len(route) - 1):
-            timeInRoad = self._distanceMatrix[route[i]][route[i+1]]
-            arrivalTime += timeInRoad
-        return timeValue
-    
-    def _calculateWeights(self, route, currentTime):
-        arrivalTime = currentTime
-        timeValue = 0.0
-        for i in range(len(route) - 1):
-            timeInRoad = self._distanceMatrix[route[i]][route[i+1]]
-            arrivalTime += timeInRoad
-            coeficient = self.timeWindowInterface.getTimeInfluence(arrivalTime, self._orderList[route[i]])
-            isNotInTime = True if not coeficient >= 0 or not coeficient <= -1 else False
-            timeValue += timeInRoad + timeInRoad * 1e5 * isNotInTime
-        return timeValue
-    
-    def ACO(self, vehicleCapacity, nAnts, iterations, alpha, beta, rho, Q, currentTimeStr):
-        n = len(self._orderList)
-        tau = np.ones((n, n))
+    def _buildRoute(self, startOfDayTime, tau, alpha, beta):
+            unvisited = set(range(1, len(self._orderList)))
+            
+            vehicles = []
+            for t_conf in self._transportCnfig:
+                vehicles.append({
+                    'route': [0],          
+                    'currPoint': 0,        
+                    'currTime': startOfDayTime,
+                    'load': 0,             
+                    'capacity': t_conf.capacity,
+                    'reloadTime': t_conf.reload_time,
+                    'finished': False      
+                })
+
+            while unvisited:
+                active_indices = [i for i, v in enumerate(vehicles) if not v['finished']]
+                
+                if not active_indices:
+                    break 
+
+                v_idx = min(active_indices, key=lambda i: vehicles[i]['currTime'])
+                vehicle = vehicles[v_idx]
+
+                currentPoint = vehicle['currPoint']
+                currentTime = vehicle['currTime']
+                
+                possibleRoutes = []
+                probabilities = []
+                
+                isFull = (vehicle['load'] >= vehicle['capacity'])
+                
+                if not isFull:
+                    for point in unvisited:
+                        eta = self._calculateEta(currentPoint, point, currentTime)
+                        if eta > 0:
+                            tauLocal = tau[currentPoint][point]
+                            p = (tauLocal ** alpha) * (eta ** beta)
+                            possibleRoutes.append(point)
+                            probabilities.append(p)
+
+                nextPoint = None
+
+                if not possibleRoutes:
+                    if currentPoint != 0:
+                        nextPoint = 0
+                    else:
+                        vehicle['finished'] = True
+                        continue
+                else:
+
+                    s = sum(probabilities)
+                    probabilities = [p / s for p in probabilities]
+                    nextPoint = np.random.choice(possibleRoutes, p=probabilities)
+
+
+                travelTime = self._distanceMatrix[currentPoint][nextPoint]
+                arrivalTime = currentTime + travelTime
+
+                if nextPoint == 0:
+                    if arrivalTime > self.workEndTime:
+                        vehicle['finished'] = True
+                        continue
+                    
+                    vehicle['currTime'] = arrivalTime + vehicle['reloadTime']
+                    vehicle['load'] = 0
+                    vehicle['currPoint'] = 0
+                    vehicle['route'].append(0)
+                else:
+
+                    tw = self._orderList[nextPoint].getTimeWindow()
+                    openWindowTime = self.timeWindowInterface.timeStrToMinutes(tw[0])
+                    
+                    actualOpen = max(arrivalTime, openWindowTime)
+                    finishService = actualOpen
+                    
+                    if finishService > self.workEndTime:
+
+                        vehicle['finished'] = True
+                        continue
+                    
+                    vehicle['currTime'] = finishService
+                    vehicle['load'] += 1
+                    vehicle['currPoint'] = nextPoint
+                    vehicle['route'].append(nextPoint)
+                    
+                    if nextPoint in unvisited:
+                        unvisited.remove(nextPoint)
+
+            transportSolution = []
+            for v in vehicles:
+                route = v['route']
+                if route[-1] != 0:
+                    route.append(0)
+                transportSolution.append(route)
+
+            return transportSolution, list(unvisited)
+
+    def _evaluate(self, solution, unvisitedClients):
+        totalTime = 0.0
+        for route in solution:
+            for i in range(len(route) - 1):
+                u, v = route[i], route[i+1]
+                totalTime += self._distanceMatrix[u][v]
+
+        penaltyForUnvisited = len(unvisitedClients) * 1e6
+        return totalTime + penaltyForUnvisited
+
+    def ACO(self, iterations, n_ants, alpha, beta, rho, Q, currentTimeForACO):
         bestRoute = None
-        bestTime = np.inf
-        for _ in range(iterations):
-            currentTime = self.timeWindowInterface.parceTime(currentTimeStr)
-            for ant in range(nAnts):
-                visited = np.zeros(n, dtype=bool)
-                route = []
-                currentLoad = 0
-                depoId = 0
-                route.append(depoId)
-                while not np.all(visited[1:]):
-                    mask = ~visited
-                    mask[depoId] = False
-                    
-                    currentPoint = route[-1]
-
-                    if currentLoad >= vehicleCapacity:
-                        route.append(depoId)
-                        currentLoad = 0
-                        currentTime = self._calculateTime(route, currentTime)
-                        continue
-                    
-                    probabilities = np.zeros(n)
-                    for j in range(n):
-                        if mask[j]:
-                            eta = self._calculateEta(currentPoint, j, currentTime)
-                            probabilities[j] = (tau[currentPoint][j] ** alpha)*(eta ** beta)
-                    sumProb = np.sum(probabilities)
-                    if sumProb == 0:
-                        route.append(depoId)
-                        currentLoad = 0
-                        currentTime = self._calculateTime(route, currentTime)
-                        continue
-
-                    probabilities /= sumProb
-                    nextPoint = np.random.choice(n, p=probabilities)
-                    currentLoad += 1
-                    route.append(nextPoint)
-                    visited[nextPoint] = True
-                if route[-1] != depoId:
-                    route.append(depoId)
-                routeWeight = self._calculateWeights(route, currentTime)
-                if routeWeight < bestTime:
-                    bestTime = routeWeight
-                    bestRoute = route
-                delta = np.zeros((n, n))
-                for i in range(len(route) - 1):
-                    a, b = route[i], route[i+1]
-                    delta[a,b] = Q/routeWeight
-                tau = (1-rho) * tau + delta
-        return bestRoute, bestTime
-
-
-    
+        bestTime = float('inf')
+        bestUnvisited = []
+        
+        dimension = len(self._orderList)
+        tau = np.ones((dimension, dimension))
+        
+        for i in range(iterations):
+            solutionsPerIteration = []
+            timePerIteration = []
+            
+            for _ in range(n_ants):
+                solution, unvisited = self._buildRoute(currentTimeForACO, tau, alpha, beta)
+                time = self._evaluate(solution, unvisited)
+                
+                solutionsPerIteration.append(solution)
+                timePerIteration.append(time)
+                
+                if time < bestTime:
+                    bestTime = time
+                    bestRoute = copy.deepcopy(solution)
+                    bestUnvisited = list(unvisited)
+            tau *= (1 - rho)
+            for solution, time in zip(solutionsPerIteration, timePerIteration):
+                delta = Q / (time + 1e-10)
+                for route in solution:
+                    for idx in range(len(route) - 1):
+                        u, v = route[idx], route[idx+1]
+                        tau[u][v] += delta
+                        # tau[v][u] += delta
+                        
+        return bestRoute, bestTime, bestUnvisited
