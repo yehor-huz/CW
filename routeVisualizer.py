@@ -31,7 +31,7 @@ class RouteVisualizer:
         
 
         plt.scatter(X[1:], Y[1:], c='black', s=40, zorder=5)
-        plt.scatter(X[0], Y[0], c='red', s=200, marker='s', label='Depot', zorder=10)
+        plt.scatter(X[0], Y[0], c='red', s=200, marker='s', label='Депо', zorder=10)
         
         for i, (x, y) in enumerate(coords):
             plt.text(x + 1, y + 1, str(i), fontsize=10, color='darkblue', fontweight='bold')
@@ -61,7 +61,7 @@ class RouteVisualizer:
                 linestyle = '-'
                 
 
-                label = f'Transport {v_idx + 1}' if t_idx == 0 else None
+                label = f'Транспорт {v_idx + 1}' if t_idx == 0 else None
                 
 
                 plt.plot(seg_x, seg_y, color=c, linestyle=linestyle, linewidth=2, label=label, alpha=0.8)
@@ -74,7 +74,7 @@ class RouteVisualizer:
                     plt.arrow(p1_x, p1_y, p2_x - p1_x, p2_y - p1_y, 
                               head_width=1.5, length_includes_head=True, color=c)
 
-        plt.title("Transport Map")
+        plt.title("Мапа маршрутів")
         plt.xlabel("X")
         plt.ylabel("Y")
         plt.legend()
@@ -86,8 +86,8 @@ class RouteVisualizer:
         for v_idx, route in enumerate(solution):
             if len(route) <= 1: continue
             
-            print(f"\nTransport №{v_idx + 1}")
-            print(f"{'From -> To':<15} | {'Arrive':<10} | {'Window':<15}")
+            print(f"\nТранспорт №{v_idx + 1}")
+            print(f"{'Звідки -> куди':<15} | {'Час прибуття':<10} | {'Вікно замовлення':<15}")
             print("-" * 45)
             
             current_time = 0.0 
@@ -100,7 +100,7 @@ class RouteVisualizer:
                 
                 if v == 0:
                     arr_str = self._minutes_to_str(arrival_time)
-                    print(f"{u:<3} -> DEPOT      | {arr_str:<10} | -")
+                    print(f"{u:<3} -> Депо      | {arr_str:<10} | -")
                     current_time = arrival_time 
                 else:
   
@@ -113,6 +113,6 @@ class RouteVisualizer:
                     arr_str = self._minutes_to_str(arrival_time)
                     win_display = f"{tw_str[0]}-{tw_str[1]}"
                     
-                    print(f"{u:<3} -> {v:<3} Client | {arr_str:<10} | {win_display:<15}")
+                    print(f"{u:<3} -> {v:<3} Замовлення | {arr_str:<10} | {win_display:<15}")
                     
                     current_time = actual_start

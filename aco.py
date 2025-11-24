@@ -5,6 +5,7 @@ from time_window_interface import TimeWindowInterface
 from order import Order
 from transportConfig import transportConfig
 
+
 def formDistanceMatrix(orderList: list[Order]):
     n = len(orderList)
     matrix = [[0.0] * n for _ in range(n)]
@@ -27,16 +28,6 @@ class ACOInterface():
         self._orderList = orderList
         self._transportCnfig = transportConfigList
         self._distanceMatrix = formDistanceMatrix(orderList)
-
-    def addToOrderList(self, newOrders: list[Order]):
-        self._orderList.append(newOrders)
-        self._distanceMatrix = formDistanceMatrix(self._orderList)
-
-    def deleteFromOrderList(self, indexList: list[int]):
-        for index in sorted(indexList, reverse=True):
-            if 0 <= index < len(self._orderList):
-                del self._orderList[index]
-        self._distanceMatrix = formDistanceMatrix(self._orderList)
 
     def _calculateEta(self, currentPoint, nextPoint, currentTime):
         dist = self._distanceMatrix[currentPoint][nextPoint]
@@ -86,8 +77,7 @@ class ACOInterface():
                 possibleRoutes = []
                 probabilities = []
                 
-                isFull = (vehicle['load'] >= vehicle['capacity'])
-                
+                isFull = (vehicle['load'] >= vehicle['capacity'])                
                 if not isFull:
                     for point in unvisited:
                         eta = self._calculateEta(currentPoint, point, currentTime)
@@ -197,3 +187,16 @@ class ACOInterface():
                         # tau[v][u] += delta
                         
         return bestRoute, bestTime, bestUnvisited
+    
+    def addToOrderList(self, newOrders: list[Order]):
+        self._orderList.extend(newOrders)
+        self._distanceMatrix = formDistanceMatrix(self._orderList)
+
+    def deleteFromOrderList(self, indexList: list[int]):
+        count = 0
+        for index in sorted(indexList, reverse=True):
+            if 0 < index < len(self._orderList):
+                del self._orderList[index]
+                count += 1
+        self._distanceMatrix = formDistanceMatrix(self._orderList)
+        return count
