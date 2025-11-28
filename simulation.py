@@ -1,173 +1,184 @@
 import random
-import copy
+import numpy as np
+from prettytable import PrettyTable
 from order import Order
-from routeVisualizer import RouteVisualizer 
+from routeVisualizer import RouteVisualizer
+from solver import Solver
+from aco import ACOSolver
+from ga import GeneticAlgorithmSolver
+from hybrid import HybridSolver
 
 class DynamicSimulator:
-    def __init__(self, aco_solver, order_generator_func=None):
-        self.solver = aco_solver
-        self.current_time = self.solver.workStartTime
-        self.history = []
-        self.total_stats = {
-            "completed_orders": 0,
-            "cancelled_orders": 0,
-            "new_orders_added": 0
-        }
+    def __init__(self, solver, allOrders, transports, solverParams, workStartTime="08:00:00", workEndTime="20:00:00",baseCancelProb=0.05, baseAddProb=0.3, peakFactor=3.0):
+        self.solver = solver
+        self.transports = transports
+        self.solverParams = solverParams
+        self.timeWindowInterface = solver.timeWindowInterface
+        self.baseCancelProb = baseCancelProb
+        self.baseAddProb = baseAddProb
+        self.peakFactor = peakFactor
+        self.depot = allOrders[0]
+        self.pendingOrders = allOrders[1:]
+        self.workStartTime = self.timeWindowInterface.timeStrToMinutes(workStartTime)
+        self.workEndTime = self.timeWindowInterface.timeStrToMinutes(workEndTime)
+        self.currentTime = self.workStartTime
+        self._sortOrdersByWindow()
 
-    def _get_first_trip(self, route):
-        try:
-            second_zero_idx = route.index(0, 1)
-            return route[:second_zero_idx+1]
-        except ValueError:
-            return route 
-
-    def _simulate_execution(self, planned_routes):
-        executed_nodes = []
-        max_return_time = self.current_time
-        executed_trips_info = []
-
-        for v_idx, route in enumerate(planned_routes):
-            if len(route) <= 2: continue 
-
-            first_trip = self._get_first_trip(route)
-            
-            trip_duration = 0
-            for i in range(len(first_trip)-1):
-                u, v = first_trip[i], first_trip[i+1]
-                trip_duration += self.solver._distanceMatrix[u][v]
-            
-            # Отримуємо час перезавантаження для конкретної машини (циклічно)
-            reload_time = self.solver._transportCnfig[v_idx % len(self.solver._transportCnfig)].reload_time
-            
-            finish_time = self.current_time + trip_duration + reload_time
-            if finish_time > max_return_time:
-                max_return_time = finish_time
-            
-            trip_nodes = [node for node in first_trip if node != 0]
-            executed_nodes.extend(trip_nodes)
-            
-            executed_trips_info.append({
-                "vehicle": v_idx,
-                "route": first_trip,
-                "finish_time": finish_time
-            })
-
-        return executed_nodes, max_return_time, executed_trips_info
-
-    def _generate_events(self, executed_nodes, max_return_time):
-        to_remove = set(executed_nodes)
-
-        all_indices = range(1, len(self.solver._orderList))
-        available_for_cancel = [i for i in all_indices if i not in to_remove]
-        
-        cancelled = []
-        if available_for_cancel and len(available_for_cancel) > 5:
-            # 10% шанс скасування, якщо є кого скасовувати
-            if random.random() < 0.3: 
-                cancelled = random.sample(available_for_cancel, 1)
-                to_remove.update(cancelled)
-                print(f"  -> ❌ Клієнт скасував замовлення: {cancelled}")
-
-        # Видаляємо виконані та скасовані
-        self.solver.deleteFromOrderList(list(to_remove))
-        
-        self.total_stats["completed_orders"] += len(executed_nodes)
-        self.total_stats["cancelled_orders"] += len(cancelled)
-
-        cutoff_time = self.solver.timeWindowInterface.timeStrToMinutes("18:00:00")
-        
-        # Додаємо нові замовлення, якщо ще не вечір
-        if max_return_time < cutoff_time:
-            # Випадкова кількість нових замовлень (0, 1 або 2)
-            num_new = random.choices([0, 1, 2], weights=[0.5, 0.3, 0.2])[0]
-            
-            if num_new > 0:
-                new_orders = []
-                for _ in range(num_new):
-                    nx, ny = random.randint(0, 100), random.randint(0, 100)
-                    # Генеруємо вікно на основі поточного часу
-                    start_h_abs = int((max_return_time // 60) + 8)
-                    start_h_abs = min(max(start_h_abs, 9), 19)
-                    
-                    # ID -1, бо він сам присвоїться або не важливий для логіки індексів
-                    new_orders.append(Order(nx, ny, f"{start_h_abs:02d}:00:00", f"{start_h_abs+2:02d}:00:00"))
-                
-                self.solver.addToOrderList(new_orders)
-                print(f"  -> 🔔 Надійшло нових замовлень: {len(new_orders)}")
-                self.total_stats["new_orders_added"] += len(new_orders)
-
-    def _format_time(self, mins):
-        h = int(mins // 60) + 8
-        m = int(mins % 60)
+    def _minutesToString(self, totalMinutes):
+        h = int(totalMinutes // 60) % 24
+        m = int(totalMinutes % 60)
         return f"{h:02d}:{m:02d}"
 
-    def run(self, steps=10, visualize_every_step=True):
-        """
-        :param steps: Максимальна кількість кроків симуляції
-        :param visualize_every_step: Якщо True, показує графік і текст на кожному кроці
-        """
-        print("=== ПОЧАТОК СИМУЛЯЦІЇ ===")
+    def _sortOrdersByWindow(self):
+        self.pendingOrders.sort(key=lambda o: self.timeWindowInterface.timeStrToMinutes(o.getTimeWindow()[0]))
+
+    def _getOrdersInWindow(self, windowSizeMinutes=180):
+        windowOrders = [self.depot]
+        windowEnd = self.currentTime + windowSizeMinutes
+
+        for order in self.pendingOrders:
+            startStr, _ = order.getTimeWindow()
+            startMin = self.timeWindowInterface.timeStrToMinutes(startStr)
+            
+            if startMin <= windowEnd:
+                windowOrders.append(order)
         
+        return windowOrders
+
+    def _calculateStepDuration(self, routes, currentWindowOrders, currentDistanceMatrix):
+        maxDuration = 0
+        for idx, route in enumerate(routes):
+            if len(route) <= 1: continue
+            routeDuration = 0
+            for i in range(len(route) - 1):
+                u = route[i]
+                v = route[i+1]                
+                dist = currentDistanceMatrix[u][v]
+                routeDuration += dist
+                
+                if v != 0:
+                    order = currentWindowOrders[v]
+                    startStr, _ = order.getTimeWindow()
+                    startMin = self.timeWindowInterface.timeStrToMinutes(startStr)
+                    
+                    arrivalAbs = self.currentTime + routeDuration
+                    if arrivalAbs < startMin:
+                        wait = startMin - arrivalAbs
+                        routeDuration += wait
+            if idx < len(self.transports):
+                routeDuration += self.transports[idx].reload_time
+            else:
+                routeDuration += 0
+
+            if routeDuration > maxDuration:
+                maxDuration = routeDuration
+
+        return max(maxDuration, 60)
+
+    def _simulateEvents(self):
+        addedLog = []
+        cancelledLog = []
+        currentHour = self.currentTime / 60.0
+        isPeak = 12.0 <= currentHour or currentHour < 16.0
+        factor = self.peakFactor if isPeak else 1.0
+        cancelProb = min(1.0, self.baseCancelProb * factor)
+        addProb = min(1.0, self.baseAddProb * factor)
+        if self.pendingOrders and np.random.random() < cancelProb:
+            count = 1
+            idx = random.randint(0, len(self.pendingOrders) - 1)
+            cancelledLog.append(self.pendingOrders.pop(idx))
+
+        minStartTime = int(self.currentTime + 180)
+        maxStartTime = int(self.workEndTime - 120)
+        
+        if minStartTime < maxStartTime and random.random() < addProb:
+            count = random.randint(2, 3) if isPeak else random.randint(1, 2)
+            for _ in range(count):
+                x = random.randint(0, 100)
+                y = random.randint(0, 100)
+
+                randomStartMin = random.randint(minStartTime, maxStartTime)
+                hStart = int(randomStartMin // 60)
+                workEndHour = int(self.workEndTime // 60)
+                hEnd = min(hStart + 2, workEndHour)
+                
+                newOrder = Order(x, y, f"{hStart:02d}:00:00", f"{hEnd:02d}:00:00")
+                self.pendingOrders.append(newOrder)
+                addedLog.append(newOrder)
+            self._sortOrdersByWindow()
+
+        return addedLog, cancelledLog
+
+    def _formatCoord(self, order):
+        if hasattr(order, 'x') and hasattr(order, 'y'):
+            return f"({order.x}, {order.y})"
+        elif hasattr(order, 'getCoordinates'):
+            c = order.getCoordinates()
+            return f"({c[0]}, {c[1]})"
+        return "(?, ?)"
+
+    def _printEventLog(self, added, cancelled):
+        if not added and not cancelled:
+            return
+
+        print("\n=== ОНОВЛЕННЯ ЧЕРГИ (Dynamic Events) ===")
+        table = PrettyTable()
+        table.field_names = ["Подія", "Координати", "Вікно", "ID"]
+        table.align = "l"
+
+        for o in added:
+            tw = f"{o.getTimeWindow()[0]} - {o.getTimeWindow()[1]}"
+            table.add_row(["Додано",  self._formatCoord(o), tw, o.strId,])
+        
+        for o in cancelled:
+            tw = f"{o.getTimeWindow()[0]} - {o.getTimeWindow()[1]}"
+            table.add_row(["Скасовано", self._formatCoord(o), tw, o.strId])
+            
+        print(table)
+
+    def run(self):
         step = 1
-        while step <= steps:
-            
-            if len(self.solver._orderList) <= 1:
-                print("Всі замовлення виконані. Кінець роботи.")
+        while self.currentTime < self.workEndTime:
+            if not self.pendingOrders:
+                print("\nВсі замовлення доставлені.")
                 break
+            print(f"\n{'='*65}")
+            print(f" ЕТАП {step} | Час: {self._minutesToString(self.currentTime)} | В черзі: {len(self.pendingOrders)}")
+            print(f"{'='*65}")
+            windowOrders = self._getOrdersInWindow(windowSizeMinutes=180)
             
-            if self.current_time >= self.solver.workEndTime:
-                print("Робочий день закінчився.")
-                break
-
-            print(f"\n--- Етап {step} | Поточний час: {self._format_time(self.current_time)} ---")
-            print(f"Замовлень у черзі: {len(self.solver._orderList) - 1}")
-
-            # 1. ПЛАНУВАННЯ (ACO)
-            best_route, cost, unvisited = self.solver.ACO(
-                iterations=20, n_ants=15, alpha=1, beta=3, rho=0.1, Q=100, 
-                currentTimeForACO=self.current_time
-            )
-            
-            if not best_route:
-                print("Неможливо побудувати маршрут. Пропуск ходу (очікування 30 хв).")
-                self.current_time += 30
+            if len(windowOrders) <= 1:
+                print(">> Немає активних замовлень у поточному вікні. Чекаємо 1 годину")
+                self.currentTime += 60
+                added, cancelled = self._simulateEvents()
+                self._printEventLog(added, cancelled)
+                step += 1
                 continue
-
-            # === ІНТЕГРАЦІЯ ВІЗУАЛІЗАЦІЇ ===
-            if visualize_every_step:
-                print(f"\n>>> Візуалізація етапу {step}")
-                # Створюємо візуалізатор з АКТУАЛЬНИМ списком замовлень
-                vis = RouteVisualizer(self.solver._orderList, self.solver.timeWindowInterface)
-                
-                # Виводимо текстовий розклад
-                vis.print_text_schedule(best_route, self.solver._distanceMatrix)
-                
-                # Малюємо графік (це заблокує виконання, доки ви не закриєте вікно)
-                print("   (Закрийте вікно графіку, щоб продовжити симуляцію...)")
-                vis.plot_solution(best_route)
-            # ===============================
-
-            # 2. ВИКОНАННЯ (Execution - тільки перший рейс)
-            executed_nodes, next_time, trips_info = self._simulate_execution(best_route)
+            self.solver.orderList = windowOrders
+            self.solver.distanceMatrix = self.solver.formDistanceMatrix(windowOrders)
+            if hasattr(self.solver, 'reset'):
+                self.solver.reset()
+            if isinstance(self.solver, HybridSolver):
+                self.solver._syncOffsprings()
+            runParams = self.solverParams.copy()
+            if isinstance(self.solver, (ACOSolver, HybridSolver)):
+                key = 'currentTimeForACO' if isinstance(self.solver, ACOSolver) else 'currentTimeForHybrid'
+                runParams[key] = self.currentTime
+            routes, cost, unvisited = self.solver.run(**runParams)
+            vis = RouteVisualizer(windowOrders, self.timeWindowInterface, self.solver.distanceMatrix)
+            vis.printTextSchedule(routes)
             
-            print(f"✅ Виконано замовлень у цьому раунді: {len(executed_nodes)}")
-            # Короткий звіт про виконання
-            # for trip in trips_info:
-            #     print(f"   Машина {trip['vehicle']+1} повернулась о {self._format_time(trip['finish_time'])}")
+            print(f">> Час виконання: {cost:.2f}")
+            vis.plot_solution(routes)
+            duration = self._calculateStepDuration(routes, windowOrders, self.solver.distanceMatrix)
+            self.currentTime += duration
 
-            # 3. ПОДІЇ (Events - видалення старих, додавання нових)
-            self._generate_events(executed_nodes, next_time)
+            processedIds = set([o.strId for o in windowOrders if o != self.depot])
+            self.pendingOrders = [o for o in self.pendingOrders if o.strId not in processedIds]
+
+            added, cancelled = self._simulateEvents()
+            self._printEventLog(added, cancelled)
             
-            self.current_time = next_time
             step += 1
-            
-            self.history.append({
-                "step": step,
-                "time": self.current_time,
-                "executed": executed_nodes
-            })
-
-        print("\n=== СИМУЛЯЦІЯ ЗАВЕРШЕНА ===")
-        print(f"Всього виконано: {self.total_stats['completed_orders']}")
-        print(f"Всього скасовано: {self.total_stats['cancelled_orders']}")
-        print(f"Нових додано: {self.total_stats['new_orders_added']}")
+        print(f"Фінальний час: {self._minutesToString(self.currentTime)}")
+        print(f"Залишок невиконаних: {len(self.pendingOrders)}")
